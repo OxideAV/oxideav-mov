@@ -1016,7 +1016,7 @@ pub struct Track {
     /// resolved via the tfhd → trex defaults cascade. Round 18
     /// builds these from `mvex/trex` + `moof/traf/tfhd/trun` so a
     /// fragmented `qt  ` or `mp4` plays straight through
-    /// [`crate::MovDemuxer::next_packet`].
+    /// [`MovDemuxer::next_packet`](oxideav_core::Demuxer::next_packet).
     pub fragment_samples: Vec<SampleEntry>,
     /// Which media-header box was found in this track's `minf`
     /// (ISO/IEC 14496-12 §8.4.5.1, "Exactly one specific media header

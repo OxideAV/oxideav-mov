@@ -626,7 +626,7 @@ impl Chan {
 /// One per-channel description record (20 bytes on disk).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChanDescription {
-    /// `mChannelLabel` — the [`AudioChannelLabel`] enum value
+    /// `mChannelLabel` — the `AudioChannelLabel` enum value
     /// identifying which channel this is (1 = Left, 2 = Right, …).
     pub label: u32,
     /// `mChannelFlags` — IEEE-754-style flag bits (bit 0 = "rectangular

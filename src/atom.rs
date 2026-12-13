@@ -205,7 +205,7 @@ pub fn skip_payload<R: Seek + ?Sized>(r: &mut R, h: &AtomHeader) -> Result<()> {
 /// `mdat` (the sample-data atom — gigabytes legitimately) is **never**
 /// read via [`read_payload`] in this crate: per-sample reads `seek` into
 /// `mdat` and pull only the bytes for the requested sample (see
-/// [`crate::demuxer::MovDemuxer::next_packet`]). So capping
+/// `crate::demuxer::MovDemuxer::next_packet`). So capping
 /// [`read_payload`] at 64 MiB does not bound the legitimate file
 /// size — only a single in-memory metadata atom.
 ///

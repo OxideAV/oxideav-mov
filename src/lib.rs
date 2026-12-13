@@ -4,7 +4,7 @@
 //! ancestor of ISO BMFF (ISO/IEC 14496-12) and the canonical `.mov`
 //! file format. The demuxer walks the atom hierarchy once, builds
 //! per-track sample tables, and exposes a packet-stream surface via
-//! the [`Demuxer`] trait when the default `registry` cargo feature
+//! the [`Demuxer`](oxideav_core::Demuxer) trait when the default `registry` cargo feature
 //! is on (or a free-standing parsing API when it's off).
 //!
 //! Reference: Apple QuickTime File Format Specification (QTFF,

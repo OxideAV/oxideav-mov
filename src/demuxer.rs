@@ -282,7 +282,7 @@ pub struct MovDemuxer {
     /// Populated at open time by [`MovDemuxer::open_with`] from the
     /// tail `mfra` box; empty when the file is not fragmented or the
     /// optional `mfra` is absent. Drives the fragmented-seek path in
-    /// [`MovDemuxer::seek_to_impl`] (§8.8.10.3).
+    /// `MovDemuxer::seek_to_impl` (§8.8.10.3).
     pub tfra_indexes: Vec<Tfra>,
     /// Caller-supplied opener resolving a **non-self** data reference
     /// (QTFF p. 94 / ISO/IEC 14496-12 §8.7.2 — a `dref` entry whose
@@ -359,7 +359,7 @@ impl MovDemuxer {
         Self::open_with_aliases_resolver(input, opener, &NULL_RESOLVER)
     }
 
-    /// Same as [`open_with_aliases`] but additionally takes a
+    /// Same as `open_with_aliases` but additionally takes a
     /// [`CodecResolverShim`] applied to the resolved alias target.
     pub fn open_with_aliases_resolver<F>(
         mut input: Box<dyn ReadSeek>,
@@ -458,7 +458,7 @@ impl MovDemuxer {
     /// Walk the input's top-level atoms looking for `moov/rmra` and
     /// return the parsed reference-movie list. Returns an empty vec
     /// when no `rmra` is present (the common case). Used by
-    /// [`open_with_aliases`] to discover alternates without committing
+    /// `open_with_aliases` to discover alternates without committing
     /// to a full demuxer construction. The reader's cursor is reset to
     /// the start on entry; on exit the cursor position is unspecified.
     pub fn probe_reference_movies(input: &mut dyn ReadSeek) -> Result<Vec<ReferenceMovie>> {
@@ -2006,7 +2006,7 @@ impl MovDemuxer {
     /// child of the track's `trgr` container. Empty slice when the
     /// track has no `trgr` child. QTFF does not define this box; for
     /// plain `.mov` inputs the result is always empty. See
-    /// [`Self::track_groups_for`] for the dual lookup ("which tracks
+    /// `Self::track_groups_for` for the dual lookup ("which tracks
     /// share this `(type, id)` group?").
     pub fn track_group_entries(
         &self,
@@ -2414,10 +2414,10 @@ impl MovDemuxer {
     /// on a track.
     ///
     /// Returns `None` when the track carries no `sdtp` box or the
-    /// sample index is past the table. The returned [`SdtpEntry`]
+    /// sample index is past the table. The returned [`SdtpEntry`](crate::sample_table::SdtpEntry)
     /// exposes the four 2-bit fields plus the convenience predicates
-    /// [`SdtpEntry::is_independent`] (I-picture, codec-agnostically)
-    /// and [`SdtpEntry::is_disposable`] (no other sample depends on
+    /// [`SdtpEntry::is_independent`](crate::sample_table::SdtpEntry::is_independent) (I-picture, codec-agnostically)
+    /// and [`SdtpEntry::is_disposable`](crate::sample_table::SdtpEntry::is_disposable) (no other sample depends on
     /// this one, so it may be skipped while rolling forward in
     /// trick-mode — §8.6.4.1).
     pub fn sample_dependency(
@@ -2561,7 +2561,7 @@ impl MovDemuxer {
     /// The track's first sample description must carry a `tmcd` body (i.e.
     /// it is a timecode track, [`Track::is_timecode`]); the per-sample
     /// payload is read from `mdat` via [`Self::sample_offset`] and decoded
-    /// by [`Tmcd::decode_sample`], yielding either a tape-counter value or
+    /// by [`Tmcd::decode_sample`](crate::timecode::Tmcd::decode_sample), yielding either a tape-counter value or
     /// a packed `[H:M:S:F]` record. Returns `None` when the track is not a
     /// timecode track / has no `tmcd` description, the index is out of
     /// range, or the byte offset cannot be resolved; `Err` only on an

@@ -656,7 +656,7 @@ pub struct AudioEntryV2 {
     /// audio; `0` otherwise (`constBitsPerChannel`).
     pub const_bits_per_channel: u32,
     /// LPCM flag values (`formatSpecificFlags`) — see
-    /// [`LpcmFlags`](crate::LpcmFlags).
+    /// [`LpcmFlags`].
     pub format_specific_flags: LpcmFlags,
     /// Bytes per audio packet, only if constant; else `0`
     /// (`constBytesPerAudioPacket`).
@@ -725,7 +725,7 @@ enum AudioDescriptionWrite {
 /// so a file written with these items round-trips through
 /// [`crate::user_data::parse_udta`] (and surfaces on
 /// [`crate::demuxer::MovDemuxer::user_data`] for movie-level items or
-/// [`crate::demuxer::Track::user_data`] for track-level items):
+/// [`crate::track::Track::user_data`] for track-level items):
 ///
 /// * [`MovMetadata::intl_text`] — an Apple international-text record
 ///   (`©XXX`). The on-disk layout is one or more
@@ -2816,7 +2816,7 @@ impl MovMuxer {
     /// fixed-point pixels — `clef` (Clean Aperture), `prof` (Production
     /// Aperture), `enof` (Encoded Pixels) — each emitted as a child sub-
     /// atom (`[ver+flags][width_fp][height_fp]`) only when present.
-    /// Use [`TaptDims::from_pixels`] to build a rectangle from integer
+    /// Use [`TaptDims::from_pixels`](crate::media_meta::TaptDims::from_pixels) to build a rectangle from integer
     /// dimensions.
     ///
     /// Rejects an unknown `track_id`, a non-video track (aperture modes
@@ -3771,7 +3771,7 @@ impl MovMuxer {
     /// `track_id` is the 1-based id returned by [`MovMuxer::add_track`].
     /// Coalescing of same-FourCC international-text records is the same
     /// as [`MovMuxer::set_metadata`]; the result surfaces on
-    /// [`crate::demuxer::Track::user_data`]. Replaces any track-level
+    /// [`crate::track::Track::user_data`]. Replaces any track-level
     /// metadata from a previous call; returns an error (leaving the
     /// track unchanged) for an unknown `track_id`.
     pub fn set_track_metadata(&mut self, track_id: u32, items: &[MovMetadata]) -> Result<()> {
@@ -3817,7 +3817,7 @@ impl MovMuxer {
     /// `track_id` is the 1-based id returned by [`MovMuxer::add_track`].
     /// The on-disk shape and round-trip semantics are identical to
     /// [`MovMuxer::set_apple_metadata`]; the result surfaces on
-    /// [`crate::demuxer::Track::meta`]. Replaces any track-level Apple
+    /// [`crate::track::Track::meta`]. Replaces any track-level Apple
     /// metadata from a previous call; returns an error (leaving the track
     /// unchanged) for an unknown `track_id`.
     pub fn set_track_apple_metadata(&mut self, track_id: u32, items: &[MovMetaItem]) -> Result<()> {

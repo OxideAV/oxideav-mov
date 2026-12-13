@@ -4,14 +4,14 @@
 //! null media header `nmhd`) declares its sample format through one of
 //! three `MetaDataSampleEntry` subclasses inside `stsd`:
 //!
-//! * `metx` — [`XMLMetaDataSampleEntry`]: XML metadata. Carries an
+//! * `metx` — `XMLMetaDataSampleEntry`: XML metadata. Carries an
 //!   optional `content_encoding`, a mandatory `namespace`, and an
 //!   optional `schema_location` (all space-separated, NUL-terminated
 //!   UTF-8 lists), followed by optional boxes (`btrt`, …).
-//! * `mett` — [`TextMetaDataSampleEntry`]: free-form text metadata.
+//! * `mett` — `TextMetaDataSampleEntry`: free-form text metadata.
 //!   Carries an optional `content_encoding`, a mandatory `mime_format`,
 //!   then optional `btrt` and `txtC` (TextConfigBox) boxes.
-//! * `urim` — [`URIMetaSampleEntry`]: URI-identified metadata. Carries
+//! * `urim` — `URIMetaSampleEntry`: URI-identified metadata. Carries
 //!   a mandatory `uri ` box, an optional `uriI` (URIInitBox), and an
 //!   optional `btrt`.
 //!
