@@ -72,6 +72,26 @@ fn seek_to_zero_resets_to_start() {
 // ─────────────────── video: keyframe-snap behaviour ───────────────────
 
 #[test]
+fn seek_during_the_next_keyframes_decode_lead_stays_in_the_current_gop() {
+    let mut d = open_fixture("h264_2s.mov").expect("committed two-GOP fixture");
+    let first = d.next_packet().unwrap();
+    let next = loop {
+        let packet = d.next_packet().unwrap();
+        if packet.flags.keyframe {
+            break packet;
+        }
+    };
+    let boundary = next.pts.unwrap();
+    assert!(boundary > next.dts.unwrap());
+    for (target, expected) in [(boundary, &next), (boundary - 1, &first)] {
+        assert_eq!(d.seek_to(0, target).unwrap(), expected.dts.unwrap());
+        let got = d.next_packet().unwrap();
+        assert_eq!(got.pts, expected.pts);
+        assert_eq!(got.data, expected.data);
+    }
+}
+
+#[test]
 fn seek_to_keyframe_lands_at_or_before_target() {
     let mut d = match open_fixture("h264_2s.mov") {
         Some(d) => d,

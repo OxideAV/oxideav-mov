@@ -6,13 +6,12 @@
 
 #![cfg(feature = "registry")]
 
+#[cfg(unix)]
 mod common;
 
-use std::io::{Cursor, Write};
-
-use common::*;
-use oxideav_core::ReadSeek;
-use oxideav_mov::{MovDemuxer, open_file_url};
+use oxideav_mov::open_file_url;
+#[cfg(unix)]
+use std::io::Write;
 
 // The three integration tests below construct `file://` URLs from
 // real filesystem paths. On Windows those paths use backslashes and
@@ -24,7 +23,11 @@ use oxideav_mov::{MovDemuxer, open_file_url};
 #[cfg(unix)]
 #[test]
 fn open_file_url_resolves_local_filesystem_alias() {
+    use common::*;
+    use oxideav_core::ReadSeek;
+    use oxideav_mov::MovDemuxer;
     use std::env;
+    use std::io::Cursor;
 
     // 1) Write a real self-contained .mov to a tempfile.
     let mut bytes = Vec::new();

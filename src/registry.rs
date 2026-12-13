@@ -133,7 +133,7 @@ struct AudioPlan {
 ///   as a `chan` extension atom.
 fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<AudioPlan> {
     let channels = params.resolved_channels().unwrap_or(1);
-    let chan = params
+    let mut chan = params
         .channel_layout
         .filter(|l| l.channel_count() == channels)
         .and_then(crate::audio_params::chan_tag_for_layout)
@@ -141,6 +141,20 @@ fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<Audio
         .unwrap_or_default();
     let classic = channels <= 2 && sample_rate <= 0xFFFF;
     if let Some(l) = PcmLayout::from_codec_id(params.codec_id.as_str()) {
+        // WAVEFORMATEXTENSIBLE orders channels by ascending mask bit.
+        // In 7.1 this puts the rear pair ahead of the side pair, the
+        // reverse of MPEG 7.1 C. A bitmap states the actual PCM order.
+        use crate::audio_params::{PCM_BITMAP, chan_atom, pcm_bitmap_layout};
+        if let Some(mask) = params
+            .blob(&PCM_BITMAP)
+            .and_then(|b| b.data.as_slice().try_into().ok())
+            .map(u32::from_le_bytes)
+            && mask.count_ones() == u32::from(channels)
+            && let Some(layout) = pcm_bitmap_layout(mask)
+            && params.channel_layout == Some(layout)
+        {
+            chan = chan_atom(crate::media_meta::TAG_USE_CHANNEL_BITMAP, mask);
+        }
         let v0 = match (l.float, l.signed, l.bits, l.big_endian) {
             (false, false, 8, _) => Some((*b"raw ", 8)),
             (false, true, 8, _) => Some((*b"twos", 8)),
@@ -795,6 +809,29 @@ impl Muxer for MovRegistryMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_bitmap_follows_the_sample_order_and_rejects_stale_masks() {
+        use crate::audio_params::PCM_BITMAP;
+        use crate::media_meta::{TAG_USE_CHANNEL_BITMAP, parse_chan};
+        use oxideav_core::{ChannelLayout, MetadataBlob};
+        let mut params = CodecParameters::audio("pcm_s16le".into())
+            .channels(8)
+            .channel_layout(ChannelLayout::Surround71)
+            .with_blob(MetadataBlob::new(PCM_BITMAP, 0x63f_u32.to_le_bytes()));
+        let plan = audio_description(&params, 48_000).unwrap();
+        let chan = parse_chan(&plan.chan[8..]).unwrap();
+        assert_eq!(chan.layout_tag, TAG_USE_CHANNEL_BITMAP);
+        assert_eq!(chan.bitmap, 0x63f);
+        // Eight discrete channels have the same count but no assigned
+        // speaker positions. The old 7.1 bitmap must not follow them.
+        params.channel_layout = Some(ChannelLayout::DiscreteN(8));
+        assert!(audio_description(&params, 48_000).unwrap().chan.is_empty());
+        params.channels = Some(2);
+        params.channel_layout = Some(ChannelLayout::Stereo);
+        let plan = audio_description(&params, 48_000).unwrap();
+        assert_eq!(parse_chan(&plan.chan[8..]).unwrap().channel_mask(), Some(3));
+    }
 
     #[test]
     fn register_via_runtime_context_installs_container() {
