@@ -216,7 +216,7 @@ pub struct MovDemuxer {
     /// packets, `None` for tracks emitted one table sample per packet.
     packeting: Vec<Option<FramePacketing>>,
     /// Per track: queue positions of its sync entries, ascending by
-    /// decode time — the seek index.
+    /// presentation time — the seek index.
     // Seeking is part of the registry `Demuxer` surface only.
     #[cfg_attr(not(feature = "registry"), allow(dead_code))]
     sync_index: Vec<Vec<u32>>,
@@ -2802,13 +2802,10 @@ impl MovDemuxer {
     /// the stbl sub-tables (`stts`/`stss`) speak the same unit, so
     /// no rescaling is required.
     ///
-    /// Reports the actual landed *decode* timestamp (DTS), matching
-    /// the value `next_packet()` will surface in `Packet.dts`. We
-    /// chose DTS over composition PTS because B-frame-heavy video
-    /// reorders display order — `next_packet().pts` may exceed the
-    /// caller's request even though decode flow is correct. Reporting
-    /// DTS lets the pipeline trust `seek_to`'s return as a
-    /// "next packet's dts will equal this" contract.
+    /// Selects a sync sample by composition time (PTS). Reports the
+    /// actual landed decode timestamp (DTS), matching the value
+    /// `next_packet()` will surface in `Packet.dts`. Reordered video
+    /// may need decoding to start before the requested display time.
     #[cfg(feature = "registry")]
     pub(crate) fn seek_to_impl(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         if !self.apply_edits {
@@ -2971,14 +2968,12 @@ impl MovDemuxer {
             return self.seek_to_fragmented(stream_index, pts);
         }
 
-        // 3. The track's sync entries, ascending by decode time: land
-        //    on the last one at or before the target (among equal
-        //    decode times, the one latest in the queue). When none is
-        //    — a target before the first sync sample — land on the
-        //    earliest sync entry.
-        let target_dts: i64 = pts.max(0);
+        // 3. Match the requested presentation time. For reordered
+        //    video the next keyframe can already be due for decoding
+        //    but still be too late for the requested picture. Equal
+        //    presentation times prefer the last entry in queue order.
         let sync = &self.sync_index[idx];
-        let after = sync.partition_point(|&p| self.samples[p as usize].1.dts as i64 <= target_dts);
+        let after = sync.partition_point(|&p| self.samples[p as usize].1.pts() <= pts);
         let cursor = *sync.get(after.saturating_sub(1)).ok_or_else(|| {
             Error::unsupported(format!(
                 "MOV: stream {stream_index} has no sync samples to seek to"
@@ -2990,10 +2985,10 @@ impl MovDemuxer {
         //    at the exact frame asked for (rounded down to a whole
         //    compressed frame), emitting the rest of the run first.
         if let Some(p) = self.packeting[idx] {
-            let into = u64::try_from(target_dts)
-                .unwrap_or(0)
-                .saturating_sub(entry.dts)
-                .min(u64::from(entry.duration.saturating_sub(1))) as u32;
+            let into = pts
+                .saturating_sub(entry.pts())
+                .max(0)
+                .min(i64::from(entry.duration.saturating_sub(1))) as u32;
             let skip = into - into % p.unit_samples;
             let skip_bytes = p.bytes_for(skip);
             if skip > 0 && skip_bytes < u64::from(entry.size) {
@@ -3386,7 +3381,7 @@ impl SampleQueue {
             }
         }
         for index in &mut sync_index {
-            let key = |&p: &u32| (samples[p as usize].1.dts as i64, p);
+            let key = |&p: &u32| (samples[p as usize].1.pts(), p);
             if !index.is_sorted_by_key(key) {
                 index.sort_by_key(key);
             }
