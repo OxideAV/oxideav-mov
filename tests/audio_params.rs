@@ -84,12 +84,12 @@ fn lpcm_version_2_matches_ffprobe() {
             "{file}"
         );
     }
-    // The 5.1 files describe their speakers through a `chan` channel
-    // bitmap, whose bit assignment is not staged: the layout is left
-    // to the count (which resolves to the 5.1 ffprobe reports).
+    // The bitmap identifies the rear pair. Preserve that detail across
+    // PCM transfers even though the named layout uses side surrounds.
     let p = params("lpcm-s16le-6ch.mov");
-    assert_eq!(p.channel_layout, None);
-    assert_eq!(p.resolved_layout(), Some(ChannelLayout::Surround51));
+    assert_eq!(p.channel_layout, Some(ChannelLayout::Surround51));
+    let mask = oxideav_core::BlobKind::from_static("wav-channel-mask");
+    assert_eq!(p.blob(&mask).unwrap().data, 0x3f_u32.to_le_bytes());
     assert_eq!(
         params("lpcm-s16le-96k.mov").channel_layout,
         Some(ChannelLayout::Stereo)

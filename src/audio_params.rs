@@ -761,16 +761,39 @@ pub fn chan_tag_for_layout(layout: oxideav_core::ChannelLayout) -> Option<u32> {
     })
 }
 
+/// WAV back-surround aliases and the WAV order for 7.0 and 7.1. The
+/// named layout conveys the speaker set, and the bitmap carries their
+/// exact order through PCM transfers. See `media_meta::Chan::channel_mask`.
+#[cfg(feature = "registry")]
+pub(crate) fn pcm_bitmap_layout(mask: u32) -> Option<oxideav_core::ChannelLayout> {
+    use oxideav_core::ChannelLayout::*;
+    Some(match mask {
+        0x33 => Quad,
+        0x3f => Surround51,
+        0x637 => Surround70,
+        0x63f => Surround71,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "registry")]
+pub(crate) const PCM_BITMAP: oxideav_core::BlobKind =
+    oxideav_core::BlobKind::from_static("wav-channel-mask");
+
 /// A framed `chan` atom (QTFF 2012-08-14 p. 186: version 0, flags 0,
 /// then the big-endian layout structure) naming a predefined layout
 /// tag — no bitmap, no channel descriptions.
 pub fn chan_atom_for_tag(tag: u32) -> Vec<u8> {
+    chan_atom(tag, 0)
+}
+
+pub(crate) fn chan_atom(tag: u32, bitmap: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(24);
     out.extend_from_slice(&24u32.to_be_bytes());
     out.extend_from_slice(b"chan");
     out.extend_from_slice(&0u32.to_be_bytes()); // version + flags
     out.extend_from_slice(&tag.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes()); // bitmap
+    out.extend_from_slice(&bitmap.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes()); // number of descriptions
     out
 }

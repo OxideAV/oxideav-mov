@@ -3928,6 +3928,18 @@ fn fill_audio_params(params: &mut CodecParameters, desc: &crate::track::SampleDe
     {
         layout = Some(l);
     }
+    if let Some(chan) = &desc.chan
+        && chan.layout_tag == crate::media_meta::TAG_USE_CHANNEL_BITMAP
+        && ap::pcm_layout(desc).is_some()
+        && let Some(l) = ap::pcm_bitmap_layout(chan.bitmap)
+        && Some(l.channel_count()) == params.channels
+    {
+        layout = Some(l);
+        params.push_blob(oxideav_core::MetadataBlob::new(
+            ap::PCM_BITMAP,
+            chan.bitmap.to_le_bytes(),
+        ));
+    }
     params.channel_layout = layout.filter(|l| Some(l.channel_count()) == params.channels);
 }
 
