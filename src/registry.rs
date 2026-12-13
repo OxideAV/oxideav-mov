@@ -823,7 +823,9 @@ mod tests {
         let chan = parse_chan(&plan.chan[8..]).unwrap();
         assert_eq!(chan.layout_tag, TAG_USE_CHANNEL_BITMAP);
         assert_eq!(chan.bitmap, 0x63f);
-        params.channel_layout = Some(ChannelLayout::Surround512);
+        // Eight discrete channels have the same count but no assigned
+        // speaker positions. The old 7.1 bitmap must not follow them.
+        params.channel_layout = Some(ChannelLayout::DiscreteN(8));
         assert!(audio_description(&params, 48_000).unwrap().chan.is_empty());
         params.channels = Some(2);
         params.channel_layout = Some(ChannelLayout::Stereo);
