@@ -54,6 +54,8 @@ pub mod uuid;
 pub mod registry;
 
 #[cfg(feature = "registry")]
+mod geometry;
+#[cfg(feature = "registry")]
 mod video_config;
 
 #[cfg(not(feature = "registry"))]

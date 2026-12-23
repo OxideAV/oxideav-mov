@@ -1105,6 +1105,21 @@ impl MovDemuxer {
         let queue = SampleQueue::build(&tracks, DEFAULT_SOUND_FRAMES_PER_PACKET, total_len)?;
         #[cfg(feature = "registry")]
         fill_params_from_samples(&mut streams, &tracks, &queue.samples, input.as_mut())?;
+        #[cfg(feature = "registry")]
+        for (stream, t) in streams.iter_mut().zip(&tracks) {
+            if t.is_video()
+                && let Some(desc) = t.sample_descriptions.first()
+            {
+                let p = &mut stream.params;
+                p.geometry = crate::geometry::video_geometry(
+                    desc,
+                    &t.tkhd,
+                    mvhd.as_ref(),
+                    p.width,
+                    p.height,
+                );
+            }
+        }
 
         // Touch the resolver to silence unused warnings on the
         // standalone build path.
