@@ -715,7 +715,9 @@ The walker is injection-hardened for network-supplied input:
   downloaded — the `mdat` of a moov-first file, a fragment in
   progress. The file opens (`is_truncated()`), nothing of the
   incomplete atom is parsed or allocated, every sample whose bytes are
-  present reads back and the first missing one fails at its own read.
+  present reads back and the first missing one fails at its own read —
+  with an I/O `UnexpectedEof`, as does the end of a movie cut inside a
+  fragment, so neither passes for the `Error::Eof` of a whole file.
 - A frame-counted sound track costs a queue entry per packet, so the
   declared-sample bound counts its packets and (byte-backed) chunks: a
   forged four-billion-frame table in a kilobyte file is refused, and a

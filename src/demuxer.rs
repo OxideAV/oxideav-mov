@@ -117,6 +117,10 @@ pub struct MovDemuxer {
     /// The top-level walk ended at an atom running past the end of
     /// the input ([`MovDemuxer::is_truncated`]).
     truncated: bool,
+    /// Where that atom starts, when it may have described more media
+    /// (anything but the `mdat` itself or free space), until
+    /// `read_next` has reported it.
+    cut_at: Option<u64>,
     /// Progressive Download Information Box (ISO/IEC 14496-12 §8.1.3)
     /// when the file's top-level carries a `pdin`. `None` for QTFF and
     /// for any ISO BMFF file that omits this optional box. Spec
@@ -639,6 +643,7 @@ impl MovDemuxer {
         // Top-level walk — accept arbitrary order, recognise the
         // common atoms, skip everything else.
         let mut truncated = false;
+        let mut cut_at: Option<u64> = None;
         loop {
             let pos = input.stream_position()?;
             if pos >= total_len {
@@ -651,6 +656,13 @@ impl MovDemuxer {
                 // is still being written (see below).
                 Err(_) if mvhd.is_some() && total_len - pos < 16 => {
                     truncated = true;
+                    // (Zero bytes are padding, not an atom — four at
+                    // least, since fewer may be the start of a size.)
+                    let mut rest = Vec::new();
+                    input.seek(SeekFrom::Start(pos))?;
+                    input.read_to_end(&mut rest)?;
+                    let padding = rest.len() >= 4 && rest.iter().all(|&b| b == 0);
+                    cut_at = (!padding).then_some(pos);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -684,9 +696,13 @@ impl MovDemuxer {
             if body_end > total_len {
                 if mvhd.is_some() {
                     truncated = true;
+                    // A sample missing from a `mdat` is reported by
+                    // its own read; a lost fragment header is not.
+                    let media = matches!(&hdr.fourcc, b"mdat" | b"free" | b"skip" | b"wide");
+                    cut_at = (!media).then_some(pos);
                     break;
                 }
-                return Err(Error::invalid(format!(
+                return Err(ends_early(format!(
                     "MOV: top-level atom '{}' extends to byte {body_end} past end-of-file {total_len}",
                     hdr.type_str(),
                 )));
@@ -1168,6 +1184,7 @@ impl MovDemuxer {
             compressed_movie_algorithm,
             faststart: seen_moov_before_mdat,
             truncated,
+            cut_at,
             pdin: file_pdin,
             ctab: movie_ctab,
             clipping: movie_clipping,
@@ -1403,12 +1420,25 @@ impl MovDemuxer {
     /// is per-sample and recoverable — call again to continue with
     /// the next sample. See [`MovDemuxer::sample_data_in_file`] /
     /// [`MovDemuxer::track_has_external_data`].
+    ///
+    /// A file that stops short is told apart from one read to its end:
+    /// every sample whose bytes are present comes first, then an
+    /// [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) — once per
+    /// sample the tables describe but the file does not hold, or once
+    /// when the file ends inside a later movie fragment.
     pub fn read_next(&mut self) -> Result<(u32, SampleEntry, Vec<u8>)> {
         let (stream_idx, mut sample) = match self.head.take() {
             Some(head) => head,
             None => {
                 let Some(&entry) = self.samples.get(self.next) else {
-                    return Err(Error::Eof);
+                    return Err(match self.cut_at.take() {
+                        Some(at) => ends_early(format!(
+                            "MOV: the file ends inside the atom at offset {at}; the media \
+                             after it is missing"
+                        )),
+                        None => Error::Eof,
+                    });
                 };
                 self.next += 1;
                 entry
@@ -1560,7 +1590,7 @@ impl MovDemuxer {
     /// size field (e.g. a multi-gigabyte `stsz` entry or `iloc` extent
     /// declared inside a kilobyte file) hits end-of-input and errors
     /// instead of pre-allocating the declared amount up front. Errors
-    /// with `Error::invalid` naming `what` on a short read.
+    /// as [`ends_early`], naming `what`, on a short read.
     fn read_exact_bounded(&mut self, offset: u64, size: u64, what: &str) -> Result<Vec<u8>> {
         let end = offset.checked_add(size);
         if end.is_none_or(|e| e > self.total_len) {
@@ -1572,7 +1602,7 @@ impl MovDemuxer {
         let Some(end) = end.filter(|&e| e <= self.total_len) else {
             // The declared bytes are not there: fail without
             // allocating for them.
-            return Err(Error::invalid(format!(
+            return Err(ends_early(format!(
                 "MOV: {what} truncated: declared {size} bytes, {} available",
                 self.total_len.saturating_sub(offset)
             )));
@@ -1587,7 +1617,7 @@ impl MovDemuxer {
         let mut buf = Vec::with_capacity(size as usize);
         (&mut *self.input).take(size).read_to_end(&mut buf)?;
         if (buf.len() as u64) < size {
-            return Err(Error::invalid(format!(
+            return Err(ends_early(format!(
                 "MOV: {what} truncated: declared {size} bytes, {} available",
                 buf.len()
             )));
@@ -3556,12 +3586,23 @@ fn read_exact_bounded_from(
     let mut buf = Vec::new();
     (&mut *input).take(size).read_to_end(&mut buf)?;
     if (buf.len() as u64) < size {
-        return Err(Error::invalid(format!(
+        return Err(ends_early(format!(
             "MOV: {what} truncated: declared {size} bytes, {} available",
             buf.len()
         )));
     }
     Ok(buf)
+}
+
+/// The error for a file that stops before the bytes its atoms promise:
+/// what a read past the end of the input gives, with a message, so a
+/// caller can tell a cut file from a malformed one — and both from
+/// `Error::Eof`, the end of a file read whole.
+fn ends_early(message: String) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
 }
 
 /// Resolve the **external** data reference (a non-self `dref` entry)

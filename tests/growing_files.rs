@@ -7,9 +7,9 @@
 
 #![cfg(feature = "registry")]
 
-use std::io::Cursor;
+use std::io::{Cursor, ErrorKind};
 
-use oxideav_core::{Demuxer, ReadSeek};
+use oxideav_core::{Demuxer, Error, ReadSeek};
 use oxideav_mov::{FragmentationMode, MovDemuxer, MovMuxer, MuxSample, MuxTrackKind};
 
 fn movie() -> MovMuxer {
@@ -65,6 +65,20 @@ fn read_all(d: &mut MovDemuxer) -> Vec<(u32, Vec<u8>)> {
         out.push((p.stream_index, p.data));
     }
     out
+}
+
+/// The first error after the packets that read back.
+fn first_error(d: &mut MovDemuxer) -> Error {
+    loop {
+        if let Err(e) = d.next_packet() {
+            return e;
+        }
+    }
+}
+
+/// The error of a file that stops short, as opposed to `Error::Eof`.
+fn is_cut(e: &Error) -> bool {
+    matches!(e, Error::Io(io) if io.kind() == ErrorKind::UnexpectedEof)
 }
 
 fn top_level_end(file: &[u8], kind: &[u8; 4]) -> usize {
@@ -148,4 +162,44 @@ fn moov_last_file_needs_its_movie_atom() {
         assert!(try_open(&file[..cut]).is_none(), "cut {cut}");
     }
     assert!(!try_open(&file).unwrap().is_truncated());
+}
+
+/// A player has to tell a film that ended from one that was cut: the
+/// error that follows the last whole packet says which.
+#[test]
+fn a_cut_file_does_not_end_like_a_whole_one() {
+    let progressive = movie().with_faststart().encode_to_vec().unwrap();
+    let fragmented = movie()
+        .with_fragmentation(FragmentationMode::ByFrameCount(6))
+        .encode_fragmented_to_vec()
+        .unwrap();
+    for file in [progressive, fragmented] {
+        assert!(first_error(&mut try_open(&file).unwrap()).is_eof());
+        // Atom boundaries, and which kind of atom ends there.
+        let mut boundaries = std::collections::BTreeMap::new();
+        let mut at = 0usize;
+        while at < file.len() {
+            let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            boundaries.insert(at + size, file[at + 4..at + 8].to_vec());
+            at += size;
+        }
+        let moov_end = top_level_end(&file, b"moov");
+        let one_piece = boundaries.values().all(|kind| kind != b"moof");
+        for cut in moov_end..file.len() {
+            let mut d = try_open(&file[..cut]).unwrap();
+            let e = first_error(&mut d);
+            // Whole as far as it goes: between two fragments.
+            let clean = !one_piece && boundaries.get(&cut).is_some_and(|kind| kind != b"moof");
+            assert_eq!(e.is_eof(), clean, "cut {cut}: {e}");
+            assert_eq!(is_cut(&e), !clean, "cut {cut}: {e}");
+            // Asked again and again, it does come to the end.
+            assert!((0..100).any(|_| d.next_packet().is_err_and(|e| e.is_eof())));
+        }
+    }
+    // Without its movie atom nothing plays, and the error says why.
+    let file = movie().encode_to_vec().unwrap();
+    let input = |n: usize| Box::new(Cursor::new(file[..n].to_vec())) as Box<dyn ReadSeek>;
+    assert!(is_cut(
+        &MovDemuxer::open(input(file.len() - 9)).err().unwrap()
+    ));
 }
