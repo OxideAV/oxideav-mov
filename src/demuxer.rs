@@ -1078,6 +1078,13 @@ impl MovDemuxer {
         // `CodecId` is stored alongside the per-track stream record.
         #[cfg(feature = "registry")]
         let mut streams = build_streams(&tracks, resolver);
+        #[cfg(feature = "registry")]
+        for (stream, t) in streams.iter_mut().zip(&tracks) {
+            if t.is_audio() {
+                let movie_scale = mvhd.as_ref().map_or(0, |m| m.time_scale);
+                stream.params.gapless = gapless_info(t, movie_scale, stream.params.sample_rate);
+            }
+        }
 
         // Tfra-driven keyframe back-patch: a common fragmented writer
         // emits a `tfra` entry per per-moof-leading sample but
@@ -1411,7 +1418,7 @@ impl MovDemuxer {
         // presentation starts or stops, so every packet lies wholly
         // inside or outside each edit and the edited stream is exact
         // to the frame. The rest of the run is read next.
-        if self.apply_edits
+        if self.edits_apply_to(stream_idx as usize)
             && let Some(p) = self.packeting.get(stream_idx as usize).copied().flatten()
             && let Some(cuts) = self.edit_cuts.get(stream_idx as usize)
         {
@@ -1775,6 +1782,9 @@ impl MovDemuxer {
     ///   and a dwell edit stretches its held sample across the
     ///   segment window. See [`crate::edit::edited_timing_for_sample`]
     ///   for the exact per-segment rules.
+    /// * A last edit of zero duration runs to the end of the media
+    ///   (ISO/IEC 14496-12 §8.6.6.1: the initial movie of a fragmented
+    ///   file does not know its length).
     /// * Tracks without an edit list follow the "no edits" rule
     ///   (QTFF p. 47): the whole media plays from movie time 0, so
     ///   their packets are unchanged.
@@ -1791,10 +1801,17 @@ impl MovDemuxer {
             return;
         };
         if enable && self.edited_segments.len() != self.tracks.len() {
+            let mut media_ends = vec![0i64; self.tracks.len()];
+            for (i, s) in &self.samples {
+                if let Some(end) = media_ends.get_mut(*i as usize) {
+                    *end = (*end).max(s.pts().saturating_add(i64::from(s.duration)));
+                }
+            }
             self.edited_segments = self
                 .tracks
                 .iter()
-                .map(|t| t.edit_segments(mvhd.time_scale, Some(mvhd.duration)))
+                .zip(media_ends)
+                .map(|(t, media_end)| applied_segments(t, mvhd, media_end))
                 .collect();
             self.edit_cuts = self
                 .tracks
@@ -1806,6 +1823,49 @@ impl MovDemuxer {
                 .collect();
         }
         self.apply_edits = enable;
+        #[cfg(feature = "registry")]
+        self.update_start_times();
+    }
+
+    /// Whether the applied mode retimes this track. One without an
+    /// edit list plays its whole media from movie time 0 (QTFF p. 47):
+    /// its packets are the media's own, whatever duration the media
+    /// header declares for them.
+    fn edits_apply_to(&self, track_index: usize) -> bool {
+        self.apply_edits
+            && self
+                .tracks
+                .get(track_index)
+                .is_some_and(|t| !t.edits.is_empty())
+    }
+
+    /// State each stream's first presentation time for the timeline in
+    /// effect: where its first presented edit starts, or — on a track
+    /// without edits, whose composition offsets need not start at zero
+    /// — its earliest sample. The media timeline states 0.
+    #[cfg(feature = "registry")]
+    fn update_start_times(&mut self) {
+        let mut earliest: Vec<Option<i64>> = vec![None; self.streams.len()];
+        if self.apply_edits {
+            for (i, s) in &self.samples {
+                if let Some(e) = earliest.get_mut(*i as usize) {
+                    *e = Some(e.map_or(s.pts(), |p| p.min(s.pts())));
+                }
+            }
+        }
+        let movie_scale = self.mvhd.as_ref().map_or(0, |m| m.time_scale);
+        for (i, first) in earliest.into_iter().enumerate() {
+            let start = if self.edits_apply_to(i) {
+                crate::edit::presentation_start(
+                    &self.edited_segments[i],
+                    movie_scale,
+                    self.tracks[i].mdhd.time_scale,
+                )
+            } else {
+                first
+            };
+            self.streams[i].start_time = Some(start.unwrap_or(0));
+        }
     }
 
     /// `true` when [`MovDemuxer::apply_edit_lists`] enabled the
@@ -2823,7 +2883,7 @@ impl MovDemuxer {
     /// may need decoding to start before the requested display time.
     #[cfg(feature = "registry")]
     pub(crate) fn seek_to_impl(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
-        if !self.apply_edits {
+        if !self.edits_apply_to(stream_index as usize) {
             return self.seek_media_impl(stream_index, pts);
         }
         // Applied edit-list mode: `pts` is an **edited-timeline**
@@ -3169,6 +3229,40 @@ impl MovDemuxer {
     }
 }
 
+/// The edit segments the applied mode maps samples through: the list
+/// as resolved, except that a last edit of zero duration, which would
+/// present nothing, runs to `media_end` (the end of the track's last
+/// sample, in media ticks).
+fn applied_segments(track: &Track, mvhd: &Mvhd, media_end: i64) -> Vec<crate::EditSegment> {
+    let mut segments = track.edit_segments(mvhd.time_scale, Some(mvhd.duration));
+    let open_ended = track.edits.last().is_some_and(|e| {
+        e.track_duration == 0 && !e.is_empty() && !e.is_dwell() && e.media_rate > 0
+    });
+    if !open_ended {
+        return segments;
+    }
+    // (Without the implicit empty edit up to the movie's duration.)
+    segments.truncate(track.edits.len());
+    if let Some(last) = segments.last_mut()
+        && let crate::EditSegmentKind::Media {
+            media_time_start,
+            media_rate,
+        } = last.kind
+    {
+        let media = i128::from(media_end) - i128::from(media_time_start);
+        let per_tick = i128::from(track.mdhd.time_scale) * i128::from(media_rate);
+        if media > 0 && per_tick > 0 {
+            // Whole movie ticks that cover the media.
+            let ticks = media * i128::from(mvhd.time_scale) * 0x0001_0000;
+            let ticks = (ticks + per_tick - 1) / per_tick;
+            last.movie_time_end = last
+                .movie_time_start
+                .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+        }
+    }
+    segments
+}
+
 /// The colour signal a `colr` atom states. An `nclx` record (ISO/IEC
 /// 14496-12 §12.1.5) carries the H.273 code points and the full-range
 /// flag. The QuickTime `nclc` record (QTFF 2012-08-14 pp. 162 – 167)
@@ -3212,6 +3306,44 @@ fn color_signal_for(
         TransferCharacteristics(u8::try_from(transfer).ok()?),
         MatrixCoefficients(u8::try_from(matrix).ok()?),
     ))
+}
+
+/// Trims a sound track's edit list states about its decoded samples,
+/// at the stream's output `rate`: the media before the edit (encoder
+/// priming, QTFF appendix "Audio Priming") and the length of the edit.
+///
+/// Only a list with one media edit, at normal speed and after any
+/// empty ones, describes a single run of the media. Its duration is in
+/// movie ticks, so a length within one tick of the whole track is the
+/// track's own rounded, not a trim; a duration of zero states none.
+#[cfg(feature = "registry")]
+fn gapless_info(track: &Track, movie_scale: u32, rate: Option<u32>) -> oxideav_core::GaplessInfo {
+    let mut info = oxideav_core::GaplessInfo::new();
+    let lead = track.edits.iter().take_while(|e| e.is_empty()).count();
+    let (&[edit], Some(rate)) = (&track.edits[lead..], rate) else {
+        return info;
+    };
+    let media_scale = u128::from(track.mdhd.time_scale);
+    if edit.is_empty() || edit.media_rate != crate::edit::MEDIA_RATE_ONE || media_scale == 0 {
+        return info;
+    }
+    let rate = u128::from(rate);
+    let priming = u128::from(edit.media_time.unsigned_abs()) * rate / media_scale;
+    let whole = u128::from(track.mdhd.duration) * rate / media_scale;
+    let movie_scale = u128::from(movie_scale);
+    let valid = (edit.track_duration != 0 && movie_scale != 0)
+        .then(|| u128::from(edit.track_duration) * rate / movie_scale)
+        .filter(|&v| {
+            // (A fragmented movie's media header counts none or some
+            // of its media: it cannot say what the edit leaves out.)
+            let tick = rate.div_ceil(movie_scale);
+            track.fragment_samples.is_empty() && (priming > 0 || v + tick < whole)
+        });
+    if priming > 0 {
+        info.priming = u32::try_from(priming).ok();
+    }
+    info.valid_samples = valid.and_then(|v| u64::try_from(v).ok());
+    info
 }
 
 /// A track's language: the `elng` extended language tag (ISO/IEC
@@ -5003,7 +5135,7 @@ impl Demuxer for MovDemuxer {
         loop {
             let (stream_idx, sample, data) = self.read_next()?;
             let stream = &self.streams[stream_idx as usize];
-            if self.apply_edits {
+            if self.edits_apply_to(stream_idx as usize) {
                 // Applied edit-list mode (QTFF pp. 46–48 / ISO/IEC
                 // 14496-12 §8.6.6): timestamps live on the edited
                 // timeline. Samples outside every edit are dropped —
@@ -5017,7 +5149,19 @@ impl Demuxer for MovDemuxer {
                             continue;
                         }
                         match self.never_presented_timing_for(stream_idx as usize, &sample) {
-                            Some(t) => (t, true),
+                            // A sample that starts before an edit and
+                            // lasts into it (the audio frame a priming
+                            // trim cuts, the picture on screen when the
+                            // edit starts) is presented in part; the
+                            // consumer trims inside it.
+                            Some(t) => {
+                                let partly = crate::edit::lasts_into_a_segment(
+                                    &self.edited_segments[stream_idx as usize],
+                                    sample.pts(),
+                                    i64::from(sample.duration),
+                                );
+                                (t, !partly)
+                            }
                             // No presenting segment to extrapolate
                             // against — drop as before.
                             None => continue,
@@ -5103,12 +5247,20 @@ impl Demuxer for MovDemuxer {
 
 // ─────────────── ContainerRegistry hook ───────────────
 
+/// The registry's demuxer factory: a [`MovDemuxer`] whose packets are
+/// on the presentation timeline ([`MovDemuxer::apply_edit_lists`] with
+/// [`MovDemuxer::emit_never_presented`]).
 #[cfg(feature = "registry")]
 pub fn open(
     input: Box<dyn oxideav_core::ReadSeek>,
     resolver: &dyn CodecResolver,
 ) -> Result<Box<dyn Demuxer>> {
-    let d = MovDemuxer::open_with(input, resolver)?;
+    let mut d = MovDemuxer::open_with(input, resolver)?;
+    // Behind the trait there is no way to opt in later, and a caller
+    // that plays or converts the movie wants its presentation: start
+    // delays and trims applied, media needed only for decoding flagged.
+    d.apply_edit_lists(true);
+    d.emit_never_presented(true);
     Ok(Box::new(d))
 }
 

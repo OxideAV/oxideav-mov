@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `CodecParameters::geometry` filled from the track and movie matrices, `pasp`, `clap` and `fiel`
+- movies opened through the registry are on their presentation timeline: edit lists applied, `start_time` and `CodecParameters::gapless` stated
 
 ## [0.0.8](https://github.com/OxideAV/oxideav-mov/compare/v0.0.7...v0.0.8) - 2026-12-13
 

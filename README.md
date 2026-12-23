@@ -94,7 +94,9 @@ Decoding stays in codec crates: this crate calls
   implementing QTFF "Finding a Sample" without iterating prior samples.
 - Edit lists (`edts/elst`): `movie_pts_for` / `media_pts_for` map
   between media- and movie-timescale PTS, handling empty / dwell /
-  composition-shift edits and non-unity `media_rate`. By default
+  composition-shift edits and non-unity `media_rate`. A movie opened
+  through the container registry is on its presentation timeline, with
+  the two switches below on; opened as a `MovDemuxer`, by default
   `next_packet` keeps the media-time PTS contract; opt-in
   `apply_edit_lists(true)` **applies** the edit list to packet timing
   (QTFF pp. 46–48 / §8.6.6) — samples outside every edit are dropped,

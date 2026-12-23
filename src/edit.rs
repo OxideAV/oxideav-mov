@@ -806,6 +806,49 @@ pub fn media_cut_points(
     cuts
 }
 
+/// Where the presentation starts, in media-timescale ticks of the
+/// edited timeline: the start of the first segment that shows media,
+/// after any empty edits. `None` when no segment does.
+#[cfg(feature = "registry")]
+pub(crate) fn presentation_start(
+    segments: &[EditSegment],
+    movie_timescale: u32,
+    media_timescale: u32,
+) -> Option<i64> {
+    if media_timescale == 0 || movie_timescale == 0 {
+        return None;
+    }
+    let first = segments.iter().find(|s| {
+        s.movie_time_end > s.movie_time_start && !matches!(s.kind, EditSegmentKind::Empty)
+    })?;
+    let mvs = i128::from(movie_timescale);
+    let start = i128::from(first.movie_time_start) * i128::from(media_timescale);
+    Some(sat_i64((start + mvs / 2) / mvs))
+}
+
+/// Whether a sample that starts at `media_pts`, before a media segment
+/// begins, lasts into that segment: it is then on screen (or, for an
+/// audio frame, partly audible) when the segment starts.
+#[cfg(feature = "registry")]
+pub(crate) fn lasts_into_a_segment(
+    segments: &[EditSegment],
+    media_pts: i64,
+    media_duration: i64,
+) -> bool {
+    let end = media_pts.saturating_add(media_duration.max(0));
+    segments.iter().any(|s| match s.kind {
+        EditSegmentKind::Media {
+            media_time_start,
+            media_rate,
+        } => {
+            media_rate > 0
+                && s.movie_time_end > s.movie_time_start
+                && i64::try_from(media_time_start).is_ok_and(|t| media_pts < t && t < end)
+        }
+        _ => false,
+    })
+}
+
 /// Extrapolated edited-timeline timing for a sample **no edit
 /// presents** — the decode-only companion to
 /// [`edited_timing_for_sample`].
