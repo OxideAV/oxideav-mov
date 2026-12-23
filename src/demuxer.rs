@@ -630,6 +630,9 @@ impl MovDemuxer {
         // populated for tracks that actually receive `traf` runs.
         let mut track_dts_cursor: std::collections::HashMap<u32, u64> =
             std::collections::HashMap::new();
+        // What the file's runs without per-sample fields may still
+        // declare.
+        let mut unbacked_samples = crate::fragment::unbacked_sample_budget(total_len);
         // Per-track running sample index for fragmented playback.
         let mut track_sample_index_cursor: std::collections::HashMap<u32, u32> =
             std::collections::HashMap::new();
@@ -864,7 +867,11 @@ impl MovDemuxer {
                     // (`pos`), which is the "first byte of the
                     // enclosing Movie Fragment Box" per §8.8.7.1.
                     let moof_start = pos;
-                    let (mfhd_opt, trafs) = crate::fragment::parse_moof(input.as_mut(), &hdr)?;
+                    let (mfhd_opt, trafs) = crate::fragment::parse_moof_within(
+                        input.as_mut(),
+                        &hdr,
+                        &mut unbacked_samples,
+                    )?;
                     // §8.8.5.3 — `mfhd.sequence_number` is mandatory.
                     // When the on-disk box is missing we fall back to 0
                     // for cross-referencing per-fragment sample-aux

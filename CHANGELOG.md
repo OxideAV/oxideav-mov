@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - movies opened through the registry are on their presentation timeline: edit lists applied, `start_time` and `CodecParameters::gapless` stated
 - a movie cut short reports `UnexpectedEof` after its last whole sample instead of ending like a whole one
 - `vvcC` configuration record of `vvc1` / `vvi1` tracks delivered as extradata
+- `trun` boxes without per-sample fields share one limit on the samples they may declare
 
 ## [0.0.8](https://github.com/OxideAV/oxideav-mov/compare/v0.0.7...v0.0.8) - 2026-12-13
 
