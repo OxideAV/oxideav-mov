@@ -165,3 +165,42 @@ fn stsd_overdeclared_count_capped_not_preallocated() {
     let cur: Box<dyn ReadSeek> = Box::new(Cursor::new(bytes));
     let _ = MovDemuxer::open(cur);
 }
+
+/// A `trun` without per-sample fields is twenty bytes whatever count it
+/// declares. One of 2^24 samples made a kilobyte file ask for over a
+/// gigabyte, and nothing limited how many of them a file held: the
+/// count is now charged to a limit the whole file shares.
+#[test]
+fn runs_without_per_sample_fields_share_one_limit() {
+    let atom = |fourcc: &[u8; 4], body: &[u8]| {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    };
+    let words = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_be_bytes()).collect() };
+    let moof = |runs: usize, count: u32| {
+        // tfhd: track 1, default-base-is-moof.
+        let mut traf = atom(b"tfhd", &words(&[0x02_0000, 1]));
+        for _ in 0..runs {
+            traf.extend(atom(b"trun", &words(&[0, count])));
+        }
+        let children = [atom(b"mfhd", &words(&[0, 1])), atom(b"traf", &traf)].concat();
+        atom(b"moof", &children)
+    };
+    let parse = |file: Vec<u8>| {
+        let mut r = Cursor::new(file);
+        let hdr = oxideav_mov::read_atom_header(&mut r).unwrap().unwrap();
+        oxideav_mov::parse_moof(&mut r, &hdr).map(|(_, trafs)| {
+            trafs[0]
+                .truns
+                .iter()
+                .map(|t| t.samples.len())
+                .sum::<usize>()
+        })
+    };
+    // Real files put a few thousand samples in such a run.
+    assert_eq!(parse(moof(4, 5000)).unwrap(), 20_000);
+    assert!(parse(moof(1, 1 << 24)).is_err());
+    assert!(parse(moof(100, 1 << 17)).is_err());
+}

@@ -117,6 +117,10 @@ pub struct MovDemuxer {
     /// The top-level walk ended at an atom running past the end of
     /// the input ([`MovDemuxer::is_truncated`]).
     truncated: bool,
+    /// Where that atom starts, when it may have described more media
+    /// (anything but the `mdat` itself or free space), until
+    /// `read_next` has reported it.
+    cut_at: Option<u64>,
     /// Progressive Download Information Box (ISO/IEC 14496-12 §8.1.3)
     /// when the file's top-level carries a `pdin`. `None` for QTFF and
     /// for any ISO BMFF file that omits this optional box. Spec
@@ -626,6 +630,9 @@ impl MovDemuxer {
         // populated for tracks that actually receive `traf` runs.
         let mut track_dts_cursor: std::collections::HashMap<u32, u64> =
             std::collections::HashMap::new();
+        // What the file's runs without per-sample fields may still
+        // declare.
+        let mut unbacked_samples = crate::fragment::unbacked_sample_budget(total_len);
         // Per-track running sample index for fragmented playback.
         let mut track_sample_index_cursor: std::collections::HashMap<u32, u32> =
             std::collections::HashMap::new();
@@ -639,6 +646,7 @@ impl MovDemuxer {
         // Top-level walk — accept arbitrary order, recognise the
         // common atoms, skip everything else.
         let mut truncated = false;
+        let mut cut_at: Option<u64> = None;
         loop {
             let pos = input.stream_position()?;
             if pos >= total_len {
@@ -651,6 +659,13 @@ impl MovDemuxer {
                 // is still being written (see below).
                 Err(_) if mvhd.is_some() && total_len - pos < 16 => {
                     truncated = true;
+                    // (Zero bytes are padding, not an atom — four at
+                    // least, since fewer may be the start of a size.)
+                    let mut rest = Vec::new();
+                    input.seek(SeekFrom::Start(pos))?;
+                    input.read_to_end(&mut rest)?;
+                    let padding = rest.len() >= 4 && rest.iter().all(|&b| b == 0);
+                    cut_at = (!padding).then_some(pos);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -684,9 +699,13 @@ impl MovDemuxer {
             if body_end > total_len {
                 if mvhd.is_some() {
                     truncated = true;
+                    // A sample missing from a `mdat` is reported by
+                    // its own read; a lost fragment header is not.
+                    let media = matches!(&hdr.fourcc, b"mdat" | b"free" | b"skip" | b"wide");
+                    cut_at = (!media).then_some(pos);
                     break;
                 }
-                return Err(Error::invalid(format!(
+                return Err(ends_early(format!(
                     "MOV: top-level atom '{}' extends to byte {body_end} past end-of-file {total_len}",
                     hdr.type_str(),
                 )));
@@ -848,7 +867,11 @@ impl MovDemuxer {
                     // (`pos`), which is the "first byte of the
                     // enclosing Movie Fragment Box" per §8.8.7.1.
                     let moof_start = pos;
-                    let (mfhd_opt, trafs) = crate::fragment::parse_moof(input.as_mut(), &hdr)?;
+                    let (mfhd_opt, trafs) = crate::fragment::parse_moof_within(
+                        input.as_mut(),
+                        &hdr,
+                        &mut unbacked_samples,
+                    )?;
                     // §8.8.5.3 — `mfhd.sequence_number` is mandatory.
                     // When the on-disk box is missing we fall back to 0
                     // for cross-referencing per-fragment sample-aux
@@ -1078,6 +1101,13 @@ impl MovDemuxer {
         // `CodecId` is stored alongside the per-track stream record.
         #[cfg(feature = "registry")]
         let mut streams = build_streams(&tracks, resolver);
+        #[cfg(feature = "registry")]
+        for (stream, t) in streams.iter_mut().zip(&tracks) {
+            if t.is_audio() {
+                let movie_scale = mvhd.as_ref().map_or(0, |m| m.time_scale);
+                stream.params.gapless = gapless_info(t, movie_scale, stream.params.sample_rate);
+            }
+        }
 
         // Tfra-driven keyframe back-patch: a common fragmented writer
         // emits a `tfra` entry per per-moof-leading sample but
@@ -1105,6 +1135,21 @@ impl MovDemuxer {
         let queue = SampleQueue::build(&tracks, DEFAULT_SOUND_FRAMES_PER_PACKET, total_len)?;
         #[cfg(feature = "registry")]
         fill_params_from_samples(&mut streams, &tracks, &queue.samples, input.as_mut())?;
+        #[cfg(feature = "registry")]
+        for (stream, t) in streams.iter_mut().zip(&tracks) {
+            if t.is_video()
+                && let Some(desc) = t.sample_descriptions.first()
+            {
+                let p = &mut stream.params;
+                p.geometry = crate::geometry::video_geometry(
+                    desc,
+                    &t.tkhd,
+                    mvhd.as_ref(),
+                    p.width,
+                    p.height,
+                );
+            }
+        }
 
         // Touch the resolver to silence unused warnings on the
         // standalone build path.
@@ -1146,6 +1191,7 @@ impl MovDemuxer {
             compressed_movie_algorithm,
             faststart: seen_moov_before_mdat,
             truncated,
+            cut_at,
             pdin: file_pdin,
             ctab: movie_ctab,
             clipping: movie_clipping,
@@ -1381,12 +1427,25 @@ impl MovDemuxer {
     /// is per-sample and recoverable — call again to continue with
     /// the next sample. See [`MovDemuxer::sample_data_in_file`] /
     /// [`MovDemuxer::track_has_external_data`].
+    ///
+    /// A file that stops short is told apart from one read to its end:
+    /// every sample whose bytes are present comes first, then an
+    /// [`Error::Io`] of kind
+    /// [`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof) — once per
+    /// sample the tables describe but the file does not hold, or once
+    /// when the file ends inside a later movie fragment.
     pub fn read_next(&mut self) -> Result<(u32, SampleEntry, Vec<u8>)> {
         let (stream_idx, mut sample) = match self.head.take() {
             Some(head) => head,
             None => {
                 let Some(&entry) = self.samples.get(self.next) else {
-                    return Err(Error::Eof);
+                    return Err(match self.cut_at.take() {
+                        Some(at) => ends_early(format!(
+                            "MOV: the file ends inside the atom at offset {at}; the media \
+                             after it is missing"
+                        )),
+                        None => Error::Eof,
+                    });
                 };
                 self.next += 1;
                 entry
@@ -1396,7 +1455,7 @@ impl MovDemuxer {
         // presentation starts or stops, so every packet lies wholly
         // inside or outside each edit and the edited stream is exact
         // to the frame. The rest of the run is read next.
-        if self.apply_edits
+        if self.edits_apply_to(stream_idx as usize)
             && let Some(p) = self.packeting.get(stream_idx as usize).copied().flatten()
             && let Some(cuts) = self.edit_cuts.get(stream_idx as usize)
         {
@@ -1538,7 +1597,7 @@ impl MovDemuxer {
     /// size field (e.g. a multi-gigabyte `stsz` entry or `iloc` extent
     /// declared inside a kilobyte file) hits end-of-input and errors
     /// instead of pre-allocating the declared amount up front. Errors
-    /// with `Error::invalid` naming `what` on a short read.
+    /// as [`ends_early`], naming `what`, on a short read.
     fn read_exact_bounded(&mut self, offset: u64, size: u64, what: &str) -> Result<Vec<u8>> {
         let end = offset.checked_add(size);
         if end.is_none_or(|e| e > self.total_len) {
@@ -1550,7 +1609,7 @@ impl MovDemuxer {
         let Some(end) = end.filter(|&e| e <= self.total_len) else {
             // The declared bytes are not there: fail without
             // allocating for them.
-            return Err(Error::invalid(format!(
+            return Err(ends_early(format!(
                 "MOV: {what} truncated: declared {size} bytes, {} available",
                 self.total_len.saturating_sub(offset)
             )));
@@ -1565,7 +1624,7 @@ impl MovDemuxer {
         let mut buf = Vec::with_capacity(size as usize);
         (&mut *self.input).take(size).read_to_end(&mut buf)?;
         if (buf.len() as u64) < size {
-            return Err(Error::invalid(format!(
+            return Err(ends_early(format!(
                 "MOV: {what} truncated: declared {size} bytes, {} available",
                 buf.len()
             )));
@@ -1760,6 +1819,9 @@ impl MovDemuxer {
     ///   and a dwell edit stretches its held sample across the
     ///   segment window. See [`crate::edit::edited_timing_for_sample`]
     ///   for the exact per-segment rules.
+    /// * A last edit of zero duration runs to the end of the media
+    ///   (ISO/IEC 14496-12 §8.6.6.1: the initial movie of a fragmented
+    ///   file does not know its length).
     /// * Tracks without an edit list follow the "no edits" rule
     ///   (QTFF p. 47): the whole media plays from movie time 0, so
     ///   their packets are unchanged.
@@ -1776,10 +1838,17 @@ impl MovDemuxer {
             return;
         };
         if enable && self.edited_segments.len() != self.tracks.len() {
+            let mut media_ends = vec![0i64; self.tracks.len()];
+            for (i, s) in &self.samples {
+                if let Some(end) = media_ends.get_mut(*i as usize) {
+                    *end = (*end).max(s.pts().saturating_add(i64::from(s.duration)));
+                }
+            }
             self.edited_segments = self
                 .tracks
                 .iter()
-                .map(|t| t.edit_segments(mvhd.time_scale, Some(mvhd.duration)))
+                .zip(media_ends)
+                .map(|(t, media_end)| applied_segments(t, mvhd, media_end))
                 .collect();
             self.edit_cuts = self
                 .tracks
@@ -1791,6 +1860,49 @@ impl MovDemuxer {
                 .collect();
         }
         self.apply_edits = enable;
+        #[cfg(feature = "registry")]
+        self.update_start_times();
+    }
+
+    /// Whether the applied mode retimes this track. One without an
+    /// edit list plays its whole media from movie time 0 (QTFF p. 47):
+    /// its packets are the media's own, whatever duration the media
+    /// header declares for them.
+    fn edits_apply_to(&self, track_index: usize) -> bool {
+        self.apply_edits
+            && self
+                .tracks
+                .get(track_index)
+                .is_some_and(|t| !t.edits.is_empty())
+    }
+
+    /// State each stream's first presentation time for the timeline in
+    /// effect: where its first presented edit starts, or — on a track
+    /// without edits, whose composition offsets need not start at zero
+    /// — its earliest sample. The media timeline states 0.
+    #[cfg(feature = "registry")]
+    fn update_start_times(&mut self) {
+        let mut earliest: Vec<Option<i64>> = vec![None; self.streams.len()];
+        if self.apply_edits {
+            for (i, s) in &self.samples {
+                if let Some(e) = earliest.get_mut(*i as usize) {
+                    *e = Some(e.map_or(s.pts(), |p| p.min(s.pts())));
+                }
+            }
+        }
+        let movie_scale = self.mvhd.as_ref().map_or(0, |m| m.time_scale);
+        for (i, first) in earliest.into_iter().enumerate() {
+            let start = if self.edits_apply_to(i) {
+                crate::edit::presentation_start(
+                    &self.edited_segments[i],
+                    movie_scale,
+                    self.tracks[i].mdhd.time_scale,
+                )
+            } else {
+                first
+            };
+            self.streams[i].start_time = Some(start.unwrap_or(0));
+        }
     }
 
     /// `true` when [`MovDemuxer::apply_edit_lists`] enabled the
@@ -2808,7 +2920,7 @@ impl MovDemuxer {
     /// may need decoding to start before the requested display time.
     #[cfg(feature = "registry")]
     pub(crate) fn seek_to_impl(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
-        if !self.apply_edits {
+        if !self.edits_apply_to(stream_index as usize) {
             return self.seek_media_impl(stream_index, pts);
         }
         // Applied edit-list mode: `pts` is an **edited-timeline**
@@ -3154,6 +3266,40 @@ impl MovDemuxer {
     }
 }
 
+/// The edit segments the applied mode maps samples through: the list
+/// as resolved, except that a last edit of zero duration, which would
+/// present nothing, runs to `media_end` (the end of the track's last
+/// sample, in media ticks).
+fn applied_segments(track: &Track, mvhd: &Mvhd, media_end: i64) -> Vec<crate::EditSegment> {
+    let mut segments = track.edit_segments(mvhd.time_scale, Some(mvhd.duration));
+    let open_ended = track.edits.last().is_some_and(|e| {
+        e.track_duration == 0 && !e.is_empty() && !e.is_dwell() && e.media_rate > 0
+    });
+    if !open_ended {
+        return segments;
+    }
+    // (Without the implicit empty edit up to the movie's duration.)
+    segments.truncate(track.edits.len());
+    if let Some(last) = segments.last_mut()
+        && let crate::EditSegmentKind::Media {
+            media_time_start,
+            media_rate,
+        } = last.kind
+    {
+        let media = i128::from(media_end) - i128::from(media_time_start);
+        let per_tick = i128::from(track.mdhd.time_scale) * i128::from(media_rate);
+        if media > 0 && per_tick > 0 {
+            // Whole movie ticks that cover the media.
+            let ticks = media * i128::from(mvhd.time_scale) * 0x0001_0000;
+            let ticks = (ticks + per_tick - 1) / per_tick;
+            last.movie_time_end = last
+                .movie_time_start
+                .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX));
+        }
+    }
+    segments
+}
+
 /// The colour signal a `colr` atom states. An `nclx` record (ISO/IEC
 /// 14496-12 §12.1.5) carries the H.273 code points and the full-range
 /// flag. The QuickTime `nclc` record (QTFF 2012-08-14 pp. 162 – 167)
@@ -3197,6 +3343,44 @@ fn color_signal_for(
         TransferCharacteristics(u8::try_from(transfer).ok()?),
         MatrixCoefficients(u8::try_from(matrix).ok()?),
     ))
+}
+
+/// Trims a sound track's edit list states about its decoded samples,
+/// at the stream's output `rate`: the media before the edit (encoder
+/// priming, QTFF appendix "Audio Priming") and the length of the edit.
+///
+/// Only a list with one media edit, at normal speed and after any
+/// empty ones, describes a single run of the media. Its duration is in
+/// movie ticks, so a length within one tick of the whole track is the
+/// track's own rounded, not a trim; a duration of zero states none.
+#[cfg(feature = "registry")]
+fn gapless_info(track: &Track, movie_scale: u32, rate: Option<u32>) -> oxideav_core::GaplessInfo {
+    let mut info = oxideav_core::GaplessInfo::new();
+    let lead = track.edits.iter().take_while(|e| e.is_empty()).count();
+    let (&[edit], Some(rate)) = (&track.edits[lead..], rate) else {
+        return info;
+    };
+    let media_scale = u128::from(track.mdhd.time_scale);
+    if edit.is_empty() || edit.media_rate != crate::edit::MEDIA_RATE_ONE || media_scale == 0 {
+        return info;
+    }
+    let rate = u128::from(rate);
+    let priming = u128::from(edit.media_time.unsigned_abs()) * rate / media_scale;
+    let whole = u128::from(track.mdhd.duration) * rate / media_scale;
+    let movie_scale = u128::from(movie_scale);
+    let valid = (edit.track_duration != 0 && movie_scale != 0)
+        .then(|| u128::from(edit.track_duration) * rate / movie_scale)
+        .filter(|&v| {
+            // (A fragmented movie's media header counts none or some
+            // of its media: it cannot say what the edit leaves out.)
+            let tick = rate.div_ceil(movie_scale);
+            track.fragment_samples.is_empty() && (priming > 0 || v + tick < whole)
+        });
+    if priming > 0 {
+        info.priming = u32::try_from(priming).ok();
+    }
+    info.valid_samples = valid.and_then(|v| u64::try_from(v).ok());
+    info
 }
 
 /// A track's language: the `elng` extended language tag (ISO/IEC
@@ -3409,12 +3593,23 @@ fn read_exact_bounded_from(
     let mut buf = Vec::new();
     (&mut *input).take(size).read_to_end(&mut buf)?;
     if (buf.len() as u64) < size {
-        return Err(Error::invalid(format!(
+        return Err(ends_early(format!(
             "MOV: {what} truncated: declared {size} bytes, {} available",
             buf.len()
         )));
     }
     Ok(buf)
+}
+
+/// The error for a file that stops before the bytes its atoms promise:
+/// what a read past the end of the input gives, with a message, so a
+/// caller can tell a cut file from a malformed one — and both from
+/// `Error::Eof`, the end of a file read whole.
+fn ends_early(message: String) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
 }
 
 /// Resolve the **external** data reference (a non-self `dref` entry)
@@ -4988,7 +5183,7 @@ impl Demuxer for MovDemuxer {
         loop {
             let (stream_idx, sample, data) = self.read_next()?;
             let stream = &self.streams[stream_idx as usize];
-            if self.apply_edits {
+            if self.edits_apply_to(stream_idx as usize) {
                 // Applied edit-list mode (QTFF pp. 46–48 / ISO/IEC
                 // 14496-12 §8.6.6): timestamps live on the edited
                 // timeline. Samples outside every edit are dropped —
@@ -5002,7 +5197,19 @@ impl Demuxer for MovDemuxer {
                             continue;
                         }
                         match self.never_presented_timing_for(stream_idx as usize, &sample) {
-                            Some(t) => (t, true),
+                            // A sample that starts before an edit and
+                            // lasts into it (the audio frame a priming
+                            // trim cuts, the picture on screen when the
+                            // edit starts) is presented in part; the
+                            // consumer trims inside it.
+                            Some(t) => {
+                                let partly = crate::edit::lasts_into_a_segment(
+                                    &self.edited_segments[stream_idx as usize],
+                                    sample.pts(),
+                                    i64::from(sample.duration),
+                                );
+                                (t, !partly)
+                            }
                             // No presenting segment to extrapolate
                             // against — drop as before.
                             None => continue,
@@ -5088,12 +5295,20 @@ impl Demuxer for MovDemuxer {
 
 // ─────────────── ContainerRegistry hook ───────────────
 
+/// The registry's demuxer factory: a [`MovDemuxer`] whose packets are
+/// on the presentation timeline ([`MovDemuxer::apply_edit_lists`] with
+/// [`MovDemuxer::emit_never_presented`]).
 #[cfg(feature = "registry")]
 pub fn open(
     input: Box<dyn oxideav_core::ReadSeek>,
     resolver: &dyn CodecResolver,
 ) -> Result<Box<dyn Demuxer>> {
-    let d = MovDemuxer::open_with(input, resolver)?;
+    let mut d = MovDemuxer::open_with(input, resolver)?;
+    // Behind the trait there is no way to opt in later, and a caller
+    // that plays or converts the movie wants its presentation: start
+    // delays and trims applied, media needed only for decoding flagged.
+    d.apply_edit_lists(true);
+    d.emit_never_presented(true);
     Ok(Box::new(d))
 }
 

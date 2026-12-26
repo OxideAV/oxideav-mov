@@ -94,7 +94,9 @@ Decoding stays in codec crates: this crate calls
   implementing QTFF "Finding a Sample" without iterating prior samples.
 - Edit lists (`edts/elst`): `movie_pts_for` / `media_pts_for` map
   between media- and movie-timescale PTS, handling empty / dwell /
-  composition-shift edits and non-unity `media_rate`. By default
+  composition-shift edits and non-unity `media_rate`. A movie opened
+  through the container registry is on its presentation timeline, with
+  the two switches below on; opened as a `MovDemuxer`, by default
   `next_packet` keeps the media-time PTS contract; opt-in
   `apply_edit_lists(true)` **applies** the edit list to packet timing
   (QTFF pp. 46–48 / §8.6.6) — samples outside every edit are dropped,
@@ -713,7 +715,9 @@ The walker is injection-hardened for network-supplied input:
   downloaded — the `mdat` of a moov-first file, a fragment in
   progress. The file opens (`is_truncated()`), nothing of the
   incomplete atom is parsed or allocated, every sample whose bytes are
-  present reads back and the first missing one fails at its own read.
+  present reads back and the first missing one fails at its own read —
+  with an I/O `UnexpectedEof`, as does the end of a movie cut inside a
+  fragment, so neither passes for the `Error::Eof` of a whole file.
 - A frame-counted sound track costs a queue entry per packet, so the
   declared-sample bound counts its packets and (byte-backed) chunks: a
   forged four-billion-frame table in a kilobyte file is refused, and a

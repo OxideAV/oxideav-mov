@@ -12,6 +12,7 @@
 //! |--------|----------------------------|---------------------------------------------|
 //! | `avcC` | `avc1` / `avc3` video      | the AVCDecoderConfigurationRecord (ISO/IEC 14496-15 §5.3.3.1; the box is a plain `Box`, §5.4.2.1, so the body *is* the record) |
 //! | `hvcC` | `hvc1` / `hev1` video      | the HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 §8.3.3.1) |
+//! | `vvcC` | `vvc1` / `vvi1` video      | the VvcDecoderConfigurationRecord (ISO/IEC 14496-15 §11.2.4) after the FullBox version/flags word |
 //! | `av1C` | `av01` video               | the AV1CodecConfigurationRecord (AV1-ISOBMFF binding §2.3) |
 //! | `vpcC` | `vp08` / `vp09` video      | the box body *including* its FullBox version/flags word |
 //! | `esds` | `mp4a` (direct or `wave`)  | the ES_Descriptor's DecoderSpecificInfo (ISO/IEC 14496-1 §7.2.6.7) |
@@ -59,7 +60,7 @@ fn record_from_atom(fourcc: &[u8; 4], payload: &[u8]) -> Option<Vec<u8>> {
             v.extend_from_slice(payload);
             Some(v)
         }
-        b"dfLa" | b"alac" => payload.get(4..).map(<[u8]>::to_vec),
+        b"dfLa" | b"alac" | b"vvcC" => payload.get(4..).map(<[u8]>::to_vec),
         b"esds" => crate::track::esds_decoder_specific_info(payload.get(4..)?),
         _ => None,
     }
@@ -169,6 +170,7 @@ pub fn config_atom_for_format(format: &[u8; 4], extradata: &[u8]) -> Vec<u8> {
     let framed = match format {
         b"avc1" | b"avc3" => Some(frame(b"avcC", &[extradata])),
         b"hvc1" | b"hev1" => Some(frame(b"hvcC", &[extradata])),
+        b"vvc1" | b"vvi1" => Some(frame(b"vvcC", &[VF0, extradata])),
         b"av01" => Some(frame(b"av1C", &[extradata])),
         b"vp08" | b"vp09" => Some(frame(b"vpcC", &[extradata])),
         b"ac-3" => Some(frame(b"dac3", &[extradata])),
@@ -241,6 +243,20 @@ mod tests {
             &body[4..]
         );
         assert!(config_record_from_extensions(&atom(b"dfLa", &[0, 0])).is_none());
+    }
+
+    /// `vvcC` is a FullBox (ISO/IEC 14496-15 §11.2.4): the decoder's
+    /// record starts after the version / flags word — its first byte
+    /// has the five reserved bits set — and the muxer puts it back.
+    #[test]
+    fn vvcc_drops_the_fullbox_word_and_gets_it_back() {
+        let record = [0xFFu8, 0x00, 0x65, 0x1F];
+        let framed = atom(b"vvcC", &[&[0u8; 4][..], &record].concat());
+        assert_eq!(config_record_from_extensions(&framed).unwrap(), record);
+        for format in [b"vvc1", b"vvi1"] {
+            assert_eq!(config_atom_for_format(format, &record), framed);
+        }
+        assert!(config_record_from_extensions(&atom(b"vvcC", &[0, 0])).is_none());
     }
 
     #[test]

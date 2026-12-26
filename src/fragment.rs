@@ -486,6 +486,17 @@ pub fn parse_tfhd(payload: &[u8]) -> Result<Tfhd> {
 /// determined by the count of bits set in the upper byte of
 /// `tr_flags` (each present field is a single `u32`).
 pub fn parse_trun(payload: &[u8]) -> Result<Trun> {
+    // Far above any real run (per-sample-defaulted CBR audio runs
+    // number in the thousands).
+    let mut budget = 1 << 24;
+    parse_trun_within(payload, &mut budget)
+}
+
+/// [`parse_trun`], charging the samples of a run without per-sample
+/// fields to `unbacked`: such a run is the same few bytes whatever
+/// count it declares, so only a limit that the whole file shares keeps
+/// a small one from asking for gigabytes of rows.
+fn parse_trun_within(payload: &[u8], unbacked: &mut u64) -> Result<Trun> {
     if payload.len() < 8 {
         return Err(Error::invalid("MOV: trun payload < 8 bytes"));
     }
@@ -542,15 +553,24 @@ pub fn parse_trun(payload: &[u8]) -> Result<Trun> {
     }
     // With all four per-sample-field flags clear the rows occupy zero
     // bytes, making `sample_count` a free field no payload length can
-    // corroborate — a forged run would materialise billions of
-    // default-shaped rows. Cap the empty-row form at a count far above
-    // any real fragment (per-sample-defaulted CBR audio runs number in
-    // the thousands).
+    // corroborate. One run stays under the cap it always had, whatever
+    // the file's length allows in all: the rows of a single run are
+    // reserved in one piece below.
     const MAX_EMPTY_ROW_TRUN_SAMPLES: u32 = 1 << 24;
     if row_size == 0 && sample_count > MAX_EMPTY_ROW_TRUN_SAMPLES {
         return Err(Error::invalid(format!(
             "MOV: trun declares {sample_count} samples with no per-sample fields"
         )));
+    }
+    if row_size == 0 {
+        *unbacked = unbacked
+            .checked_sub(u64::from(sample_count))
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "MOV: trun declares {sample_count} samples with no per-sample fields, \
+                     more than the file can hold"
+                ))
+            })?;
     }
     let mut samples = Vec::with_capacity(sample_count as usize);
     for _ in 0..sample_count {
@@ -629,6 +649,16 @@ pub fn parse_trun(payload: &[u8]) -> Result<Trun> {
 /// sample-aux to a fragmented accessor that mirrors the `stbl`-scope
 /// [`crate::MovDemuxer::sample_aux_info`] path.
 pub fn parse_traf<R: Read + Seek + ?Sized>(r: &mut R, hdr: &AtomHeader) -> Result<TrafParse> {
+    let mut budget = unbacked_sample_budget(r.seek(SeekFrom::End(0))?);
+    parse_traf_within(r, hdr, &mut budget)
+}
+
+/// [`parse_traf`] with the file's limit of [`parse_trun_within`].
+fn parse_traf_within<R: Read + Seek + ?Sized>(
+    r: &mut R,
+    hdr: &AtomHeader,
+    unbacked: &mut u64,
+) -> Result<TrafParse> {
     let body_end = hdr.payload_offset + hdr.payload_len().unwrap_or(0);
     r.seek(SeekFrom::Start(hdr.payload_offset))?;
     let mut tfhd: Option<Tfhd> = None;
@@ -648,7 +678,7 @@ pub fn parse_traf<R: Read + Seek + ?Sized>(r: &mut R, hdr: &AtomHeader) -> Resul
             }
             b"trun" => {
                 let body = read_payload(r, child)?;
-                truns.push(parse_trun(&body)?);
+                truns.push(parse_trun_within(&body, unbacked)?);
             }
             t if t == &SAIZ => {
                 // §8.7.8.3 — at most one `saiz` per (aux_info_type,
@@ -768,6 +798,24 @@ pub fn parse_moof<R: Read + Seek + ?Sized>(
     r: &mut R,
     hdr: &AtomHeader,
 ) -> Result<(Option<Mfhd>, Vec<TrafRecord>)> {
+    let mut budget = unbacked_sample_budget(r.seek(SeekFrom::End(0))?);
+    parse_moof_within(r, hdr, &mut budget)
+}
+
+/// How many samples the runs without per-sample fields of an
+/// `input_len`-byte file may declare in all: a sample has at least a
+/// byte of data. The floor, that of the sample tables, is for a movie
+/// whose data lies in another file, which this length says nothing of.
+pub(crate) fn unbacked_sample_budget(input_len: u64) -> u64 {
+    input_len.max(1 << 20)
+}
+
+/// [`parse_moof`] with the file's limit of [`parse_trun_within`].
+pub(crate) fn parse_moof_within<R: Read + Seek + ?Sized>(
+    r: &mut R,
+    hdr: &AtomHeader,
+    unbacked: &mut u64,
+) -> Result<(Option<Mfhd>, Vec<TrafRecord>)> {
     let body_end = hdr.payload_offset + hdr.payload_len().unwrap_or(0);
     r.seek(SeekFrom::Start(hdr.payload_offset))?;
     let mut mfhd: Option<Mfhd> = None;
@@ -779,7 +827,7 @@ pub fn parse_moof<R: Read + Seek + ?Sized>(
                 mfhd = Some(parse_mfhd(&body)?);
             }
             t if t == &TRAF => {
-                let parsed = parse_traf(r, child)?;
+                let parsed = parse_traf_within(r, child, unbacked)?;
                 if let Some(tfhd) = parsed.tfhd {
                     trafs.push(TrafRecord {
                         tfhd,
