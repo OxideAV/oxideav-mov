@@ -23,8 +23,9 @@ const fn quarter_turn_cw(height: i32) -> [i32; 9] {
 }
 
 fn put_matrix(body: &mut [u8], at: usize, m: &[i32; 9]) {
-    for (slot, v) in body[at..at + 36].chunks_exact_mut(4).zip(m) {
-        slot.copy_from_slice(&v.to_be_bytes());
+    let (slots, _) = body[at..at + 36].as_chunks_mut::<4>();
+    for (slot, v) in slots.iter_mut().zip(m) {
+        *slot = v.to_be_bytes();
     }
 }
 
