@@ -33,8 +33,12 @@ pub(crate) fn video_geometry(
         )),
         // (The size of a track with a clean aperture is the
         // aperture's, so it says nothing of the whole picture.)
+        // (Nor does a track size of the shape the sample description
+        // declares: the stream then reports another picture than the
+        // one the header was written for, a cropping window say, and
+        // the header states no scaling.)
         _ => size
-            .filter(|_| desc.clap.is_none())
+            .filter(|_| desc.clap.is_none() && !same_shape(desc, tkhd))
             .and_then(|(w, h)| {
                 VideoGeometry::pixel_aspect_for_display(w, h, tkhd.width_fp, tkhd.height_fp)
             })
@@ -49,6 +53,15 @@ pub(crate) fn video_geometry(
     }
     g.display_matrix = display_matrix(&tkhd.matrix, mvhd.map(|m| &m.matrix));
     g
+}
+
+/// Whether the track header's size has the shape of the picture the
+/// sample description declares (its default, ISO/IEC 14496-12
+/// §8.3.2.3: "the pixel dimensions of the images are the default
+/// values").
+fn same_shape(desc: &SampleDescription, tkhd: &Tkhd) -> bool {
+    u64::from(tkhd.width_fp) * u64::from(desc.height)
+        == u64::from(tkhd.height_fp) * u64::from(desc.width)
 }
 
 /// `clap` as the core record. The offsets are from the centre of the
