@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.9](https://github.com/OxideAV/oxideav-mov/compare/v0.0.8...v0.0.9) - 2026-12-26
+
+### Fixed
+
+- fixup for #10: write the test matrices through as_chunks_mut
+- fixup for #10: no pixel aspect ratio from a track size of the described shape
+- fixup for #10: keep the per-run cap on runs without per-sample fields
+
+### Other
+
+- runs without per-sample fields share one limit
+- VVC tracks carry their configuration record
+- a movie cut short does not end like a whole one
+- movies opened through the registry are on their presentation timeline
+- video streams state their geometry
+
 ### Fixed
 
 - `CodecParameters::geometry` filled from the track and movie matrices, `pasp`, `clap` and `fiel`
