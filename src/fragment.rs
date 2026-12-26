@@ -553,7 +553,15 @@ fn parse_trun_within(payload: &[u8], unbacked: &mut u64) -> Result<Trun> {
     }
     // With all four per-sample-field flags clear the rows occupy zero
     // bytes, making `sample_count` a free field no payload length can
-    // corroborate.
+    // corroborate. One run stays under the cap it always had, whatever
+    // the file's length allows in all: the rows of a single run are
+    // reserved in one piece below.
+    const MAX_EMPTY_ROW_TRUN_SAMPLES: u32 = 1 << 24;
+    if row_size == 0 && sample_count > MAX_EMPTY_ROW_TRUN_SAMPLES {
+        return Err(Error::invalid(format!(
+            "MOV: trun declares {sample_count} samples with no per-sample fields"
+        )));
+    }
     if row_size == 0 {
         *unbacked = unbacked
             .checked_sub(u64::from(sample_count))
