@@ -79,7 +79,7 @@ cargo-fuzz = true
 # aborts, or OOMs.
 [dependencies]
 libfuzzer-sys = "0.4"
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-mov]
 path = ".."

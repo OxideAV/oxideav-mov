@@ -26,7 +26,7 @@ registry = ["dep:oxideav-core"]
 # downstream consumers can depend on `oxideav-mov` with
 # `default-features = false` and avoid the framework dependency tree
 # entirely.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 # `compcol` (Karpelès Lab's compression collection, the workspace-wide
 # choice for byte-stream codecs) supplies the RFC 1950 zlib stream that
